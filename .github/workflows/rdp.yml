@@ -1,21 +1,100 @@
 name: RDP
 
-on: [workflow_dispatch]
+on:
+  workflow_dispatch:
 
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 360
     steps:
-      - name: Download ngrok
+      - name: Enable RDP and create user
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
-          Invoke-WebRequest https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-stable-windows-amd64.zip -OutFile ngrok.zip
-          Expand-Archive ngrok.zip
-          ./ngrok.exe authtoken YOUR_AUTH_TOKEN
-
-      - name: Enable RDP
-        run: |
-          net user kamel123 MyStrong123 /add
-          net localgroup administrators kamel123 /add
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+            Write-Host "::error::Missing secret RDP_PASSWORD. Set it in Settings > Secrets and variables > Actions."
+            exit 1
+          }
+          $user = "kamel123"
+          net user $user $env:RDP_PASSWORD /add /expires:never 2>$null
+          net user $user $env:RDP_PASSWORD /active:yes
+          net localgroup administrators $user /add 2>$null
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name 'fDenyTSConnections' -Value 0
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name 'UserAuthentication' -Value 0
           Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
-          ./ngrok.exe tcp 3389
+          Write-Host "RDP enabled for user $user"
+
+      - name: Check Tailscale secret
+        shell: pwsh
+        env:
+          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_AUTH_KEY)) {
+            $msg = @"
+          ## Tailscale auth key missing
+
+          1. Register: https://login.tailscale.com/start
+          2. Create a reusable, ephemeral auth key: https://login.tailscale.com/admin/settings/keys
+          3. Add it as repo secret `TAILSCALE_AUTH_KEY`:
+             Settings > Secrets and variables > Actions > New repository secret
+             or: gh secret set TAILSCALE_AUTH_KEY -R onar2446/free-rdp-server
+          4. Re-run this workflow.
+          "@
+            $msg | Out-File -Append $env:GITHUB_STEP_SUMMARY
+            Write-Host "::error::Missing secret TAILSCALE_AUTH_KEY - see the run summary for the Tailscale registration / auth-key links."
+            exit 1
+          }
+
+      - name: Connect to Tailscale
+        uses: tailscale/github-action@v4
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTH_KEY }}
+          hostname: rdp-${{ github.run_id }}
+          args: "--accept-dns=false"
+
+      - name: Print RDP connection info
+        shell: pwsh
+        run: |
+          $ts = (Get-Command tailscale -ErrorAction SilentlyContinue)
+          $tsPath = if ($ts) { $ts.Source } elseif (Test-Path "C:\Program Files\Tailscale\tailscale.exe") { "C:\Program Files\Tailscale\tailscale.exe" } else { "tailscale" }
+          Write-Host "Using tailscale binary: $tsPath"
+          $status = & $tsPath status --json | ConvertFrom-Json
+          $ip = $status.Self.TailscaleIPs[0]
+          $dns = $status.Self.DNSName
+          $hostName = $status.Self.HostName
+          $summary = @"
+          ## RDP connection info
+
+          | Field | Value |
+          |---|---|
+          | Tailscale IP (use this on your device) | ``$ip`` |
+          | MagicDNS name | ``$dns`` |
+          | Hostname | ``$hostName`` |
+          | Port | ``3389`` |
+          | Username | ``kamel123`` |
+          | Password | the ``RDP_PASSWORD`` secret (same value you set in GitHub Secrets) |
+
+          Connect from a device signed into the same Tailscale account (install Tailscale there first: https://tailscale.com/download), then use Windows Remote Desktop with address ``$ip`` (or ``$dns``) and port ``3389``.
+
+          This runner stays alive until the job timeout (max 6 hours). Cancel the run to stop it sooner.
+          "@
+          $summary | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          Write-Host "========================================"
+          Write-Host "RDP INFO"
+          Write-Host "Tailscale IP : $ip"
+          Write-Host "MagicDNS     : $dns"
+          Write-Host "Hostname     : $hostName"
+          Write-Host "Port         : 3389"
+          Write-Host "Username     : kamel123"
+          Write-Host "Password     : (RDP_PASSWORD secret)"
+          Write-Host "========================================"
+
+      - name: Keep runner alive
+        shell: pwsh
+        run: |
+          while ($true) {
+            Write-Host "$(Get-Date -Format 'HH:mm:ss') - RDP is running via Tailscale. Cancel this workflow run to stop it."
+            Start-Sleep -Seconds 60
+          }
